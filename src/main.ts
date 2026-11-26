@@ -143,7 +143,7 @@ app.innerHTML = `
     </section>
 
     <footer class="page-footer">
-      <span>Web Audio 时钟排程 · 整小节预排 + 边界重排，杜绝漏拍 / 多响</span>
+      <span>Web Audio 时钟排程 · 每声部每小节 1 个预渲染声源（每小节合计 ≤2）· 边界重排杜绝漏拍 / 多响</span>
     </footer>
 
     <div id="selftest-root"></div>
@@ -164,6 +164,21 @@ window.__polyrhythm = { engine, output, getDraft: () => ({ ...draft, beats: [...
 
 const draft: Pattern = { barDuration: 2, beats: [3, 2] };
 let lastSubmitted: Pattern = { ...draft, beats: [...draft.beats] };
+
+// 页面空闲时就离线渲染默认节奏的整小节缓冲（OfflineAudioContext 无需手势），
+// 这样点击开始时前几个小节的声源可以同步创建、首拍时刻最稳。
+output.prefetchPattern?.(draft);
+
+// 停止态拖动滑块时，防抖预热“最新草稿”的缓冲；播放中的提交会立即预热，
+// 这里只负责让“下一次开始”更快。
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleDraftPrefetch(): void {
+  if (prefetchTimer !== null) clearTimeout(prefetchTimer);
+  prefetchTimer = setTimeout(() => {
+    prefetchTimer = null;
+    output.prefetchPattern?.(clampPattern(draft));
+  }, 80);
+}
 
 // ---- DOM 引用 ---------------------------------------------------------
 
@@ -243,6 +258,7 @@ function onDraftChange(): void {
   if (!engine.isRunning()) {
     // 停止状态下所见即开始节奏。
     lastSubmitted = { ...draft, beats: [...draft.beats] };
+    scheduleDraftPrefetch();
   }
   syncControlUI();
 }
@@ -335,6 +351,8 @@ function commitDraft(): void {
   const p = clampPattern(draft);
   draft.barDuration = p.barDuration;
   draft.beats = [...p.beats] as [number, number];
+  // 立即开始离线渲染目标节奏的整小节缓冲（与随后排程共用同一个 Promise）。
+  output.prefetchPattern?.(p);
 
   if (!engine.isRunning()) {
     // 停止时参数本来就会用于下一次开始。

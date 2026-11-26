@@ -12,6 +12,13 @@
  * - 目标小节及其后已排程的内容会被整段取消并按新参数重排，
  *   且目标首拍距当前至少 100ms，所有被取消的声音都还没到鸣响时刻，
  *   因此未静音声部不会漏拍，也不会残留旧拍 / 多响。
+ * - 目标之前的小节（尤其“前一小节”）一律不取消：它已响起的拍声连同
+ *   释放尾音由输出层自然奏完，这就是“换拍时前一小节自然收尾”。
+ *
+ * 排程粒度：输出层实现 scheduleVoiceBar 时，每个声部每小节只排程一次
+ * （WebAudioOutput 将整小节预渲染进一个 AudioBuffer，用 1 个
+ * AudioBufferSourceNode 播放），固定节奏下每新增一小节，两声部合计只
+ * 新建 2 个 Web Audio 声源节点；否则回退逐拍 scheduleHit。
  *
  * 静音：引擎始终为两个声部排程全部拍点，静音只是输出层增益为 0。
  * 所以解除静音时，声部自然落在“它原来的下一拍”上，相位从未中断。
@@ -24,14 +31,16 @@ import {
   type Pattern,
   type VoiceId,
 } from './pattern';
-import type { AudioOutput, HitToken } from './output';
+import type { AudioOutput, BarToken, HitToken, ScheduleHitRequest } from './output';
 
 interface PlannedBar {
   index: number;
   start: number;
   pattern: Pattern;
-  /** tokens[voice][beatIndex] */
+  /** 逐拍回退路径的令牌：tokens[voice][beatIndex] */
   tokens: [Map<number, HitToken>, Map<number, HitToken>];
+  /** 整小节排程路径的令牌：barTokens[voice]（生产 Web Audio 路径）。 */
+  barTokens: [BarToken | null, BarToken | null];
 }
 
 export interface SubmitResult {
@@ -265,25 +274,59 @@ export class PolyrhythmEngine {
       start,
       pattern,
       tokens: [new Map(), new Map()],
+      barTokens: [null, null],
     };
 
     ([0, 1] as VoiceId[]).forEach((voice) => {
-      const count = pattern.beats[voice];
-      const step = pattern.barDuration / count;
-      for (let j = 0; j < count; j++) {
-        const time = start + j * step;
-        const token = this.output.scheduleHit({
-          time,
-          voice,
-          barIndex: index,
-          beatIndex: j,
-          accent: j === 0,
-        });
-        bar.tokens[voice].set(j, token);
-      }
+      this.scheduleVoice(bar, voice, start, pattern);
     });
 
     return bar;
+  }
+
+  /**
+   * 排程一个声部在本小节的全部拍点。
+   * 输出层支持整小节接口时只发起一次调用 —— WebAudioOutput 借此让
+   * “每多排一个小节”在两声部合计下只新建 2 个声源节点（每声部 1 个）；
+   * 否则回退为逐拍 scheduleHit，时序与取消语义完全不变。
+   */
+  private scheduleVoice(
+    bar: PlannedBar,
+    voice: VoiceId,
+    start: number,
+    pattern: Pattern,
+  ): void {
+    const count = pattern.beats[voice];
+    const step = pattern.barDuration / count;
+    const requests: ScheduleHitRequest[] = [];
+    for (let j = 0; j < count; j++) {
+      requests.push({
+        time: start + j * step,
+        voice,
+        barIndex: bar.index,
+        beatIndex: j,
+        accent: j === 0,
+      });
+    }
+
+    if (this.output.scheduleVoiceBar && this.output.cancelBar) {
+      bar.barTokens[voice] = this.output.scheduleVoiceBar({
+        voice,
+        barIndex: bar.index,
+        barStart: start,
+        barDuration: pattern.barDuration,
+        hits: requests.map((r) => ({
+          beatIndex: r.beatIndex,
+          time: r.time,
+          accent: r.accent,
+        })),
+      });
+      return;
+    }
+
+    for (const req of requests) {
+      bar.tokens[voice].set(req.beatIndex, this.output.scheduleHit(req));
+    }
   }
 
   private appendNextBar(): void {
@@ -319,16 +362,26 @@ export class PolyrhythmEngine {
   }
 
   private cancelBarTokens(bar: PlannedBar): void {
-    for (const voiceMap of bar.tokens) {
-      for (const token of voiceMap.values()) {
+    ([0, 1] as VoiceId[]).forEach((voice) => {
+      const barToken = bar.barTokens[voice];
+      if (barToken && this.output.cancelBar) {
         try {
-          this.output.cancelHit(token);
+          this.output.cancelBar(barToken);
         } catch {
           // 取消失败不应中断状态迁移；输出层断开连接本身也会保证静音。
         }
+        bar.barTokens[voice] = null;
       }
-      voiceMap.clear();
-    }
+
+      for (const token of bar.tokens[voice].values()) {
+        try {
+          this.output.cancelHit(token);
+        } catch {
+          // 同上。
+        }
+      }
+      bar.tokens[voice].clear();
+    });
   }
 
   private barEnd(bar: PlannedBar): number {

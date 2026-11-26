@@ -321,6 +321,113 @@ function checkStopCancelsFuture(): void {
   assert(remaining.length === 0, `停止后不应残留有效排程，剩余 ${remaining.length}`);
 }
 
+function checkPreviousBarNotCancelledOnChange(): void {
+  // 换拍只重排目标小节及其后；“前一小节”一个拍点都不能被取消，
+  // 已响起的拍声（及其尾音）由输出层自然收尾。
+  const h = new Harness();
+  h.start({ barDuration: 2, beats: [3, 2] }); // bar0 [0.1,2.1)
+  h.advanceTo(0.5);
+
+  const r = h.submit({ barDuration: 1, beats: [5, 4] });
+  assert(r.targetBarIndex === 1, '应定在 bar1');
+
+  const bar0 = h.hitsOfBar(0);
+  assert(bar0.length === 5, `bar0 原始排程应为 A3+B2=5 拍，实际 ${bar0.length}`);
+  const cancelledBar0 = bar0.filter((x) => x.cancelled);
+  assert(
+    cancelledBar0.length === 0,
+    `换拍取消了前一小节的 ${cancelledBar0.length} 个拍点，无法自然收尾`,
+  );
+
+  h.advanceTo(3.6);
+  // bar0 的全部拍点（含提交瞬间尚未到达的 1.1 / 1.433 / 1.6）都必须真正鸣响。
+  for (const hit of bar0) {
+    const outcome = h.outcomes.get(hit.id);
+    assert(outcome?.sounded === true, `前一小节拍点未鸣响: voice${hit.voice} t=${hit.time}`);
+  }
+  expectGrid(h, 1, 2.1, 1, [5, 4]);
+  expectGrid(h, 2, 3.1, 1, [5, 4]);
+  assertNoDuplicateActive(h);
+}
+
+function checkStopAndImmediateRestart(): void {
+  // 停止后“同一时刻”立即重开：旧一轮排程必须全部保持取消，
+  // 有效拍点只能属于新一轮，不能听到旧拍复活 / 新旧叠加。
+  const h = new Harness();
+  h.start({ barDuration: 2, beats: [4, 4] });
+  h.advanceTo(0.45);
+  h.stop();
+  assert(h.out.activeHits().length === 0, '停止后不应残留有效排程');
+
+  const oldIds = new Set(h.out.hits.map((x) => x.id));
+  const restartT = h.out.t; // 0.45，不推进时钟，模拟立刻再点开始
+  h.start({ barDuration: 1, beats: [3, 5] });
+  const newT0 = restartT + 0.1; // Harness 构造参数 startDelay = 0.1
+
+  h.advanceTo(restartT + 4);
+
+  assert(h.out.restoreCount >= 1, '重新开始应调用 restoreTransport');
+  // 旧 id 必须始终停留在 cancelled 状态。
+  for (const hit of h.out.hits) {
+    if (oldIds.has(hit.id)) {
+      assert(hit.cancelled, `停止前的旧排程在重开后复活: id=${hit.id}`);
+    }
+  }
+  // 所有有效拍点都必须来自新一轮（新 id、时间不早于新首拍）。
+  const active = h.out.activeHits();
+  assert(active.length > 0, '重开后应当存在新一轮有效排程');
+  assert(
+    active.every((x) => !oldIds.has(x.id)),
+    '有效排程中混入了旧一轮的拍点',
+  );
+  assert(
+    active.every((x) => x.time >= newT0 - 1e-9),
+    '存在早于新一轮首拍的有效拍点',
+  );
+
+  // 新一轮网格正确（bar 编号从 0 重新开始；旧 bar0 已全部取消，不影响断言）。
+  expectGrid(h, 0, newT0, 1, [3, 5]);
+  expectGrid(h, 1, newT0 + 1, 1, [3, 5]);
+  expectGrid(h, 2, newT0 + 2, 1, [3, 5]);
+  assertNoDuplicateActive(h);
+}
+
+function checkVoiceBarBatching(): void {
+  // 固定节奏下，引擎必须按“每小节每声部一次”发起整小节排程 ——
+  // 生产实现里这恰好映射为每小节合计 2 个 Web Audio 声源节点。
+  const h = new Harness();
+  h.start({ barDuration: 2, beats: [5, 4] });
+  h.advanceTo(8.5); // 连续经过多个小节，全程不提交、不静音
+
+  assert(h.out.barSchedules.length > 0, 'MockOutput 应收到整小节排程调用');
+
+  const perBar = new Map<number, number>();
+  for (const req of h.out.barSchedules) {
+    perBar.set(req.barIndex, (perBar.get(req.barIndex) ?? 0) + 1);
+
+    const expectedBeats = req.voice === 0 ? 5 : 4;
+    assert(
+      req.hits.length === expectedBeats,
+      `bar${req.barIndex} v${req.voice} 拍数 ${req.hits.length} != ${expectedBeats}`,
+    );
+    req.hits.forEach((hit, j) => {
+      assert(hit.beatIndex === j, 'beatIndex 必须按序');
+      const expectedTime = req.barStart + (j * req.barDuration) / expectedBeats;
+      assert(
+        approx(hit.time, expectedTime, 1e-6),
+        `bar${req.barIndex} v${req.voice} #${j} 时间 ${hit.time} != ${expectedTime}`,
+      );
+      assert(hit.accent === (j === 0), '只有首拍应带重音标记');
+    });
+  }
+
+  assert(perBar.size >= 4, `固定节奏下应已排程至少 4 个小节，实际 ${perBar.size}`);
+  for (const [barIndex, count] of perBar) {
+    assert(count === 2, `bar${barIndex} 整小节排程 ${count} 次，期望恰好 2 次（每声部 1 次）`);
+  }
+  assertNoDuplicateActive(h);
+}
+
 // ---- 公共不变量 -------------------------------------------------------
 
 function assertNoDuplicateActive(h: Harness): void {
@@ -433,7 +540,10 @@ export function runSelfChecks(): CheckResult[] {
     ['不足 100ms：再等一小节', checkLateChange],
     ['同小节多组改动：最后提交者胜', checkLastWriteWinsSameBar],
     ['静音连续性：相位不停、解除接原拍、B 照常', checkMuteContinuity],
+    ['换拍不取消前一小节：旧拍全部自然鸣响收尾', checkPreviousBarNotCancelledOnChange],
     ['停止：取消全部未响排程并静音总线', checkStopCancelsFuture],
+    ['停止后立即重开：只有新一轮排程且网格正确', checkStopAndImmediateRestart],
+    ['声源合并：固定节奏每小节恰好 2 次同声部整小节排程', checkVoiceBarBatching],
   ];
 
   const results: CheckResult[] = syncCases.map(([name, fn]) => {
