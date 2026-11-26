@@ -1,0 +1,11 @@
+services:
+  polyrhythm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: polyrhythm-practice:1.0.0
+    container_name: polyrhythm-practice
+    ports:
+      # 宿主机端口:容器端口 —— 演示页地址 http://localhost:8080
+      - "8080:80"
+    restart: unless-stopped

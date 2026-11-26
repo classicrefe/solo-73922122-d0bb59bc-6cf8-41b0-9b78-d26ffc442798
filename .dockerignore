@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.gitignore
+.browser
+artifacts
+npm-debug.log*
+coverage
+test-results
+playwright-report
+artifacts
+.DS_Store

@@ -1,0 +1,9 @@
+node_modules
+dist
+coverage
+test-results
+playwright-report
+artifacts
+.browser
+*.log
+.DS_Store
